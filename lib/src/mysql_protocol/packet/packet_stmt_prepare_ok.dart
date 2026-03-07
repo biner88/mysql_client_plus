@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+
 import 'package:mysql_client_plus/mysql_protocol.dart';
 
 class MySQLPacketStmtPrepareOK extends MySQLPacketPayload {
@@ -35,8 +36,10 @@ class MySQLPacketStmtPrepareOK extends MySQLPacketPayload {
     // filler
     offset += 1;
 
-    final numWarnings = byteData.getUint16(offset, Endian.little);
-    offset += 2;
+    // Check length first because some MySQL-compatible servers (like Apache Doris) may not use filler
+    final numWarnings = byteData.lengthInBytes > offset
+        ? byteData.getUint16(offset, Endian.little)
+        : 0;
 
     return MySQLPacketStmtPrepareOK(
       header: header,
