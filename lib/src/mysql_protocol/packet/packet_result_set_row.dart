@@ -27,7 +27,7 @@ class MySQLResultSetRowPacket extends MySQLPacketPayload {
         values.add(null);
         offset++;
       } else {
-        if (_isBinaryType(colDef.type)) {
+        if (_isStringOrBlobType(colDef.type)) {
           final isBinary = (colDef.flags & 0x80) != 0;
           if (isBinary) {
             final lengthEncoded = buffer.getLengthEncodedBytes(offset);
@@ -67,11 +67,19 @@ class MySQLResultSetRowPacket extends MySQLPacketPayload {
     throw UnimplementedError();
   }
 
-  static bool _isBinaryType(MySQLColumnType colType) {
+  /// Returns true for MySQL column types that carry string/blob data.
+  ///
+  /// This covers all TEXT/BLOB types plus MYSQL_TYPE_STRING and
+  /// MYSQL_TYPE_VAR_STRING, which MySQL uses for VARCHAR/CHAR/TEXT columns.
+  /// For these types the BINARY flag (0x80) determines whether the data
+  /// should be decoded as UTF-8 text or returned as raw bytes.
+  static bool _isStringOrBlobType(MySQLColumnType colType) {
     return colType.intVal == MySQLColumnType.tinyBlobType.intVal ||
         colType.intVal == MySQLColumnType.mediumBlobType.intVal ||
         colType.intVal == MySQLColumnType.longBlobType.intVal ||
         colType.intVal == MySQLColumnType.blobType.intVal ||
-        colType.intVal == MySQLColumnType.geometryType.intVal;
+        colType.intVal == MySQLColumnType.geometryType.intVal ||
+        colType.intVal == MySQLColumnType.varStringType.intVal ||
+        colType.intVal == MySQLColumnType.stringType.intVal;
   }
 }

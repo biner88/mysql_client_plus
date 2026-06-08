@@ -46,45 +46,56 @@ extension MySQLUint8ListExtension on Uint8List {
 }
 
 extension MySQLByteDataExtension on ByteData {
+  /// Decodes a MySQL length-encoded integer (packet length) starting at [startOffset].
+  ///
+  /// Returns a tuple of (value, bytesConsumed).
+  ///
+  /// MySQL length encoding:
+  /// - 0x00–0xfa (0–250): value = firstByte, size = 1
+  /// - 0xfb         (251) : NULL marker, value = 0 (caller should check separately), size = 1
+  /// - 0xfc         (252) : next 2 bytes little-endian, size = 3
+  /// - 0xfd         (253) : next 3 bytes little-endian, size = 4
+  /// - 0xfe         (254) : next 8 bytes little-endian, size = 9
+  /// - 0xff         (255) : invalid
   Tuple2<BigInt, int> getVariableEncInt(int startOffset) {
-    int firstByte = getUint8(startOffset);
-    if (firstByte < 0xfb) {
+    final firstByte = getUint8(startOffset);
+
+    if (firstByte <= 0xfa) {
       return Tuple2(BigInt.from(firstByte), 1);
     }
 
-    if (firstByte == 0xfc) {
-      String radix =
-          getUint8(startOffset + 2).toRadixString(16).padLeft(2, '0') +
-              getUint8(startOffset + 1).toRadixString(16).padLeft(2, '0');
+    if (firstByte == 0xfb) {
+      // NULL marker
+      return Tuple2(BigInt.zero, 1);
+    }
 
-      return Tuple2(BigInt.parse(radix, radix: 16), 3);
+    if (firstByte == 0xfc) {
+      final value = getUint16(startOffset + 1, Endian.little);
+      return Tuple2(BigInt.from(value), 3);
     }
 
     if (firstByte == 0xfd) {
-      String radix =
-          getUint8(startOffset + 3).toRadixString(16).padLeft(2, '0') +
-              getUint8(startOffset + 2).toRadixString(16).padLeft(2, '0') +
-              getUint8(startOffset + 1).toRadixString(16).padLeft(2, '0');
-
-      return Tuple2(BigInt.parse(radix, radix: 16), 4);
+      final value = getUint24(startOffset + 1);
+      return Tuple2(BigInt.from(value), 4);
     }
 
     if (firstByte == 0xfe) {
-      String radix =
-          getUint8(startOffset + 8).toRadixString(16).padLeft(2, '0') +
-              getUint8(startOffset + 7).toRadixString(16).padLeft(2, '0') +
-              getUint8(startOffset + 6).toRadixString(16).padLeft(2, '0') +
-              getUint8(startOffset + 5).toRadixString(16).padLeft(2, '0') +
-              getUint8(startOffset + 4).toRadixString(16).padLeft(2, '0') +
-              getUint8(startOffset + 3).toRadixString(16).padLeft(2, '0') +
-              getUint8(startOffset + 2).toRadixString(16).padLeft(2, '0') +
-              getUint8(startOffset + 1).toRadixString(16).padLeft(2, '0');
-
-      return Tuple2(BigInt.parse(radix, radix: 16), 9);
+      final value = getUint64(startOffset + 1, Endian.little);
+      return Tuple2(BigInt.from(value), 9);
     }
 
+    // 0xff is invalid for length-encoded integers
     throw MySQLProtocolException(
-        "Wrong first byte, while decoding getVariableEncInt");
+        "Wrong first byte 0xff, while decoding getVariableEncInt");
+  }
+
+  int getUint24(int startOffset) {
+    final bd = ByteData(4);
+    bd.setUint8(0, getUint8(startOffset));
+    bd.setUint8(1, getUint8(startOffset + 1));
+    bd.setUint8(2, getUint8(startOffset + 2));
+    bd.setUint8(3, 0);
+    return bd.getUint32(0, Endian.little);
   }
 
   int getInt2(int startOffset) {
