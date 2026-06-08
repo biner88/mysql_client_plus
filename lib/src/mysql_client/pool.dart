@@ -133,8 +133,8 @@ class MySQLConnectionPool {
 
     // connection can be created only if allConnections < maxConnections
     // use a local variable to avoid race conditions
-    final canCreate = _idleConnections.length + _activeConnections.length <
-        maxConnections;
+    final canCreate =
+        _idleConnections.length + _activeConnections.length < maxConnections;
 
     if (canCreate) {
       final conn = await MySQLConnection.createConnection(

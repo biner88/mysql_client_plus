@@ -118,7 +118,7 @@ extension MySQLByteDataExtension on ByteData {
 }
 
 extension MySQLByteWriterExtension on ByteDataWriter {
-  writeVariableEncInt(int value) {
+  void writeVariableEncInt(int value) {
     if (value < 251) {
       writeUint8(value);
     } else if (value >= 251 && value < 65536) {
