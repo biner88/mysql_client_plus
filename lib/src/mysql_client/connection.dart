@@ -218,6 +218,21 @@ class MySQLConnection {
 
             _socket.add(responsePacket.encode());
             return;
+          case 'caching_sha2_password':
+            if (_secure) {
+              final response = MySQLPacket(
+                sequenceID: authSwitchPacket.sequenceID + 1,
+                payload: MySQLPacketAuthSwitchResponse(
+                    authData:
+                        Uint8List.fromList(utf8.encode('$_password\u0000'))),
+                payloadLength: 0,
+              );
+              _socket.add(response.encode());
+            } else {
+              throw MySQLClientException(
+                  "Auth plugin caching_sha2_password is supported only with secure connections. Pass secure: true or use another auth method");
+            }
+            return;
           case 'sha256_password':
             if (_secure) {
               final response = MySQLPacket(
