@@ -1,3 +1,7 @@
+## 0.1.3
+* Add support for the caching_sha2_password authentication plugin.
+* Fix MaxConnections has no effect  [#1](https://github.com/biner88/mysql_client_plus/issues/2)
+* Fix ORDER BY on queries with large TEXT columns causes protocol parsing error  [#1](https://github.com/biner88/mysql_client_plus/issues/3)
 ## 0.1.2
 
 * Fix Support Urdu Arabic select  [#1](https://github.com/biner88/mysql_client_plus/issues/1)
