@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:mysql_client_plus/exception.dart';
 import 'package:mysql_client_plus/mysql_client_plus.dart';
 
 /// Class to create and manage pool of database connections
@@ -18,6 +19,7 @@ class MySQLConnectionPool {
 
   final List<MySQLConnection> _activeConnections = [];
   final List<MySQLConnection> _idleConnections = [];
+  final List<Completer<MySQLConnection>> _waiters = [];
 
   /// Creates new pool
   ///
@@ -71,6 +73,16 @@ class MySQLConnectionPool {
 
   /// Closes all connections in this pool and frees resources
   Future<void> close() async {
+    // complete all waiters with error
+    for (final waiter in _waiters) {
+      if (!waiter.isCompleted) {
+        waiter.completeError(
+          MySQLClientException("Connection pool is closed"),
+        );
+      }
+    }
+    _waiters.clear();
+
     for (final conn in _allConnections) {
       await conn.close();
     }
@@ -82,7 +94,7 @@ class MySQLConnectionPool {
   Future<PreparedStmt> prepare(String query, [bool iterable = false]) async {
     final conn = await _getFreeConnection();
     try {
-      final stmt = conn.prepare(query, iterable);
+      final stmt = await conn.prepare(query, iterable);
       _releaseConnection(conn);
       return stmt;
     } catch (e) {
@@ -114,13 +126,17 @@ class MySQLConnectionPool {
   Future<MySQLConnection> _getFreeConnection() async {
     // if there is idle connection, return it
     if (_idleConnections.isNotEmpty) {
-      final conn = _idleConnections.first;
-      _idleConnections.remove(conn);
+      final conn = _idleConnections.removeAt(0);
       _activeConnections.add(conn);
       return conn;
     }
 
-    if (allConnectionsQty < maxConnections) {
+    // connection can be created only if allConnections < maxConnections
+    // use a local variable to avoid race conditions
+    final canCreate = _idleConnections.length + _activeConnections.length <
+        maxConnections;
+
+    if (canCreate) {
       final conn = await MySQLConnection.createConnection(
         host: host,
         port: port,
@@ -143,19 +159,28 @@ class MySQLConnectionPool {
       });
 
       return conn;
-    } else {
-      // wait for idle connection
-      await Future.doWhile(() => idleConnectionsQty == 0);
-      final conn = _idleConnections.first;
-      _idleConnections.remove(conn);
-      _activeConnections.add(conn);
-      return conn;
     }
+
+    // all connections are busy, wait for a released connection
+    final completer = Completer<MySQLConnection>();
+    _waiters.add(completer);
+    return completer.future;
   }
 
   void _releaseConnection(MySQLConnection conn) {
     // remove from active
     _activeConnections.remove(conn);
+
+    // if someone is waiting for a connection, give it to them directly
+    if (_waiters.isNotEmpty) {
+      final waiter = _waiters.removeAt(0);
+      if (!waiter.isCompleted) {
+        _activeConnections.add(conn);
+        waiter.complete(conn);
+        return;
+      }
+    }
+
     _idleConnections.add(conn);
   }
 }
