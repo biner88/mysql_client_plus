@@ -220,6 +220,20 @@ void main() {
         '4');
   }, skip: skip);
 
+  test('cold pool limits 100 simultaneous requests', () async {
+    final db = pool(size: 2);
+    addTearDown(() => db.close());
+    final ids = await Future.wait(List.generate(
+        100,
+        (_) => db.withConnection((conn) async =>
+            (await conn.execute('SELECT CONNECTION_ID(), SLEEP(0.01)'))
+                .rows
+                .single
+                .colAt(0)))).timeout(const Duration(seconds: 15));
+    expect(ids.toSet().length, lessThanOrEqualTo(2));
+    expect(db.allConnectionsQty, lessThanOrEqualTo(2));
+  }, skip: skip);
+
   test('connection failures wake pool waiters', () async {
     final db =
         pool(secure: false, allowKey: true, size: 1, password: 'incorrect');
@@ -297,14 +311,59 @@ void main() {
     final waiting = db.execute('SELECT SLEEP(10)');
     final failure = expectLater(waiting, throwsA(isA<Exception>()));
     await Future.delayed(const Duration(milliseconds: 200));
+    final queued = db.execute('SELECT 42');
     await controller.execute('KILL CONNECTION $id');
     await failure.timeout(const Duration(seconds: 3));
+    expect(
+        (await queued.timeout(const Duration(seconds: 3))).rows.single.colAt(0),
+        '42');
     expect(
         (await db.execute('SELECT 1').timeout(const Duration(seconds: 3)))
             .rows
             .single
             .colAt(0),
         '1');
+  }, skip: skip);
+
+  test('ordered large geometry text results decode correctly', () async {
+    final setup = pool(size: 1);
+    final query = pool(size: 1);
+    addTearDown(() async {
+      await setup.execute('DROP TABLE IF EXISTS issue_3_polygons');
+      await setup.close();
+      await query.close();
+    });
+    await setup.execute('DROP TABLE IF EXISTS issue_3_polygons');
+    await setup.execute(
+        'CREATE TABLE issue_3_polygons (id INT PRIMARY KEY, name VARCHAR(30), geometry GEOMETRY NOT NULL, category INT, source VARCHAR(10), is_active BOOLEAN)');
+    for (var start = 0; start < 1500; start += 250) {
+      final rows = List.generate(250, (offset) {
+        final id = start + offset;
+        final count = 200 + (id * 67 % 4300);
+        final source = id % 5 == 0 ? 'NULL' : "'s${id % 7}'";
+        return "($id, 'name $id', ST_GeomFromText(CONCAT('LINESTRING(', REPEAT('0 0,', $count), '1 1)')), ${id % 11}, $source, 1)";
+      });
+      await setup
+          .execute('INSERT INTO issue_3_polygons VALUES ${rows.join(',')}');
+    }
+    const select =
+        "SELECT id, name, ST_AsText(geometry, 'axis-order=long-lat') AS wkt, category, source FROM issue_3_polygons WHERE is_active = 1";
+    final result = await query.execute('$select ORDER BY category, source, id');
+    expect(result.rows.length, 1500);
+    for (final row in result.rows) {
+      final id = int.parse(row.colByName('id')!);
+      final count = 200 + (id * 67 % 4300);
+      expect(row.colByName('name'), 'name $id');
+      expect(row.colByName('wkt'), 'LINESTRING(${'0 0,' * count}1 1)');
+      expect(row.colByName('category'), '${id % 11}');
+      expect(row.colByName('source'), id % 5 == 0 ? null : 's${id % 7}');
+    }
+    final limited =
+        await query.execute('$select ORDER BY category, source, id LIMIT 5');
+    expect(limited.rows.map((row) => row.colByName('id')).toList(),
+        result.rows.take(5).map((row) => row.colByName('id')).toList());
+    final unordered = await query.execute(select);
+    expect(unordered.rows.length, 1500);
   }, skip: skip);
 
   test('binary collations remain text while binary data remains bytes',
