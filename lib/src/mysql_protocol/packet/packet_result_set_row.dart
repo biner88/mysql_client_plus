@@ -28,7 +28,7 @@ class MySQLResultSetRowPacket extends MySQLPacketPayload {
         offset++;
       } else {
         if (_isStringOrBlobType(colDef.type)) {
-          final isBinary = (colDef.flags & 0x80) != 0;
+          final isBinary = colDef.charset == 63;
           if (isBinary) {
             final lengthEncoded = buffer.getLengthEncodedBytes(offset);
             offset += lengthEncoded.item2;
@@ -71,8 +71,7 @@ class MySQLResultSetRowPacket extends MySQLPacketPayload {
   ///
   /// This covers all TEXT/BLOB types plus MYSQL_TYPE_STRING and
   /// MYSQL_TYPE_VAR_STRING, which MySQL uses for VARCHAR/CHAR/TEXT columns.
-  /// For these types the BINARY flag (0x80) determines whether the data
-  /// should be decoded as UTF-8 text or returned as raw bytes.
+  /// Binary collation (63) distinguishes bytes from text with a binary sort.
   static bool _isStringOrBlobType(MySQLColumnType colType) {
     return colType.intVal == MySQLColumnType.tinyBlobType.intVal ||
         colType.intVal == MySQLColumnType.mediumBlobType.intVal ||

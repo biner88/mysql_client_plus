@@ -56,6 +56,7 @@ class MySQLBinaryResultSetRowPacket extends MySQLPacketPayload {
           buffer,
           offset,
           colDefs[x].flags,
+          colDefs[x].charset,
         );
         offset += parseResult.item2;
         values.add(parseResult.item1);

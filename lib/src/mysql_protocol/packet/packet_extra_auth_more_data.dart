@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
+
 import 'package:buffer/buffer.dart';
 import 'package:mysql_client_plus/mysql_protocol.dart';
 import 'package:pointycastle/export.dart';
@@ -29,8 +30,9 @@ class MySQLPacketAuthMoreData extends MySQLPacketPayload {
     final topLevelSeq = asn1Parser.nextObject() as ASN1Sequence;
     final publicKeyBitString = topLevelSeq.elements![1] as ASN1BitString;
 
-    final publicKeyAsn =
-        ASN1Parser(publicKeyBitString.stringValues as Uint8List);
+    final publicKeyAsn = ASN1Parser(
+      publicKeyBitString.stringValues as Uint8List,
+    );
     final publicKeySeq = publicKeyAsn.nextObject() as ASN1Sequence;
 
     final modulus = publicKeySeq.elements![0] as ASN1Integer;
@@ -43,6 +45,7 @@ class MySQLPacketAuthMoreData extends MySQLPacketPayload {
   static Uint8List encryptPasswordWithRSA({
     required String password,
     required String publicKeyPem,
+    Uint8List? challenge,
   }) {
     final publicKey = _parsePublicKeyFromPem(publicKeyPem);
 
@@ -50,6 +53,14 @@ class MySQLPacketAuthMoreData extends MySQLPacketPayload {
       ..init(true, PublicKeyParameter<RSAPublicKey>(publicKey));
 
     final plaintext = Uint8List.fromList(utf8.encode('$password\u0000'));
+    if (challenge != null) {
+      if (challenge.isEmpty) {
+        throw ArgumentError('Authentication challenge is empty');
+      }
+      for (var i = 0; i < plaintext.length; i++) {
+        plaintext[i] ^= challenge[i % challenge.length];
+      }
+    }
     return encryptor.process(plaintext);
   }
 

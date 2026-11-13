@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+
 import 'package:mysql_client_plus/mysql_protocol.dart';
 import 'package:mysql_client_plus/exception.dart';
 
@@ -13,7 +14,7 @@ enum _MySQLConnectionState {
   connectionEstablished,
   waitingCommandResponse,
   quitCommandSend,
-  closed
+  closed,
 }
 
 /// Main class to interact with MySQL database
@@ -33,9 +34,13 @@ class MySQLConnection {
   final String _collation;
   final String? _databaseName;
   Future<void> Function(Uint8List data)? _responseCallback;
+  void Function(Object error)? _abortPending;
   final List<void Function()> _onCloseCallbacks = [];
   bool _inTransaction = false;
   final bool _secure;
+  final bool _allowPublicKeyRetrieval;
+  Uint8List? _authSeed;
+  bool _awaitingServerPublicKey = false;
   final List<int> _incompleteBufferData = [];
   Object? _lastError;
   int _serverCapabilities = 0;
@@ -50,12 +55,14 @@ class MySQLConnection {
     required String password,
     required String collation,
     bool secure = true,
+    bool allowPublicKeyRetrieval = false,
     String? databaseName,
   })  : _socket = socket,
         _username = username,
         _password = password,
         _databaseName = databaseName,
         _secure = secure,
+        _allowPublicKeyRetrieval = allowPublicKeyRetrieval,
         _collation = collation;
 
   /// Creates connection with provided options.
@@ -67,7 +74,9 @@ class MySQLConnection {
   /// [host] host to connect to. Can be String or InternetAddress.
   /// [userName] database user name.
   /// [password] user password.
-  /// [secure] If true - TLS will be used, if false - ordinary TCL connection.
+  /// [secure] If true - TLS will be used, if false - ordinary TCP connection.
+  /// [allowPublicKeyRetrieval] permits requesting an unverified RSA key for
+  /// non-TLS password authentication; enable it only on a trusted network.
   /// [databaseName] Optional database name to connect to.
   /// [collation] Optional collaction to use.
   ///
@@ -82,6 +91,7 @@ class MySQLConnection {
     required String userName,
     required String password,
     bool secure = true,
+    bool allowPublicKeyRetrieval = false,
     String? databaseName,
     String collation = 'utf8mb4_general_ci',
     SecurityContext? securityContext,
@@ -102,6 +112,7 @@ class MySQLConnection {
       password: password,
       databaseName: databaseName,
       secure: secure,
+      allowPublicKeyRetrieval: allowPublicKeyRetrieval,
       collation: collation,
     );
 
@@ -138,39 +149,39 @@ class MySQLConnection {
         _processSocketData(chunk)
             .onError((error, stackTrace) => _lastError = error);
       }
-    });
+    }, onError: (Object error, StackTrace _) => _handleSocketClose(error));
 
     _socketSubscription!.onDone(() {
       _handleSocketClose();
     });
 
-    // wait for connection established
-    await Future.doWhile(() async {
-      if (_lastError != null) {
-        final err = _lastError;
-        _forceClose();
-        throw err!;
-      }
+    try {
+      await Future.doWhile(() async {
+        if (_lastError != null) throw _lastError!;
+        if (_state == _MySQLConnectionState.closed) {
+          throw MySQLClientException('Connection closed');
+        }
+        if (_state == _MySQLConnectionState.connectionEstablished) return false;
+        await Future.delayed(Duration(milliseconds: 100));
+        return true;
+      }).timeout(Duration(milliseconds: timeoutMs));
 
-      if (_state == _MySQLConnectionState.connectionEstablished) {
-        return false;
-      }
-
-      await Future.delayed(Duration(milliseconds: 100));
-
-      return true;
-    }).timeout(Duration(
-      milliseconds: timeoutMs,
-    ));
-
-    // set connection charset
-    await execute(
-      'SET @@collation_connection=$_collation, @@character_set_client=utf8mb4, @@character_set_connection=utf8mb4, @@character_set_results=utf8mb4',
-    );
+      await execute(
+        'SET @@collation_connection=$_collation, @@character_set_client=utf8mb4, @@character_set_connection=utf8mb4, @@character_set_results=utf8mb4',
+      );
+    } catch (_) {
+      _forceClose();
+      rethrow;
+    }
   }
 
-  void _handleSocketClose() {
+  void _handleSocketClose([Object? cause]) {
+    final error = cause ?? MySQLClientException('Connection closed');
+    _lastError = error;
+    _abortPending?.call(error);
+    _abortPending = null;
     _connected = false;
+    _state = _MySQLConnectionState.closed;
     _socket.destroy();
 
     for (var element in _onCloseCallbacks) {
@@ -194,14 +205,18 @@ class MySQLConnection {
 
     if (_state == _MySQLConnectionState.initialHandshakeResponseSend) {
       // check for auth switch request
-      try {
-        final authSwitchPacket =
-            MySQLPacket.decodeAuthSwitchRequestPacket(data);
+      if (data.length > 4 && data[4] == 0xfe) {
+        final authSwitchPacket = MySQLPacket.decodeAuthSwitchRequestPacket(
+          data,
+        );
 
         final payload =
             authSwitchPacket.payload as MySQLPacketAuthSwitchRequest;
         // logger.d("Processing AuthSwitchRequestPacket");
         _activeAuthPluginName = payload.authPluginName;
+        _authSeed = Uint8List.fromList(
+          payload.authPluginData.take(20).toList(),
+        );
 
         switch (payload.authPluginName) {
           case 'mysql_native_password':
@@ -219,40 +234,48 @@ class MySQLConnection {
             _socket.add(responsePacket.encode());
             return;
           case 'caching_sha2_password':
-            if (_secure) {
-              final response = MySQLPacket(
-                sequenceID: authSwitchPacket.sequenceID + 1,
-                payload: MySQLPacketAuthSwitchResponse(
-                    authData:
-                        Uint8List.fromList(utf8.encode('$_password\u0000'))),
-                payloadLength: 0,
-              );
-              _socket.add(response.encode());
-            } else {
-              throw MySQLClientException(
-                  "Auth plugin caching_sha2_password is supported only with secure connections. Pass secure: true or use another auth method");
-            }
+            final response = MySQLPacket(
+              sequenceID: authSwitchPacket.sequenceID + 1,
+              payload:
+                  MySQLPacketAuthSwitchResponse.createWithCachingSha2Password(
+                password: _password,
+                challenge: _authSeed!,
+              ),
+              payloadLength: 0,
+            );
+            _socket.add(response.encode());
             return;
           case 'sha256_password':
             if (_secure) {
               final response = MySQLPacket(
                 sequenceID: authSwitchPacket.sequenceID + 1,
                 payload: MySQLPacketAuthSwitchResponse(
-                    authData:
-                        Uint8List.fromList(utf8.encode('$_password\u0000'))),
+                  authData: Uint8List.fromList(utf8.encode('$_password\u0000')),
+                ),
                 payloadLength: 0,
               );
               _socket.add(response.encode());
             } else {
-              _socket.add(Uint8List.fromList([0x01]));
+              if (!_allowPublicKeyRetrieval && _password.isNotEmpty) {
+                throw MySQLClientException(
+                    'sha256_password requires TLS or allowPublicKeyRetrieval');
+              }
+              _awaitingServerPublicKey = _password.isNotEmpty;
+              _socket.add(MySQLPacket(
+                sequenceID: authSwitchPacket.sequenceID + 1,
+                payload: MySQLPacketAuthSwitchResponse(
+                    authData: _password.isEmpty
+                        ? Uint8List(0)
+                        : Uint8List.fromList([1])),
+                payloadLength: 0,
+              ).encode());
             }
             return;
           default:
             throw MySQLClientException(
-                "Unsupported auth plugin name: ${payload.authPluginName}");
+              "Unsupported auth plugin name: ${payload.authPluginName}",
+            );
         }
-      } catch (e) {
-        // not auth switch request packet, continue packet processing
       }
 
       MySQLPacket packet;
@@ -267,24 +290,59 @@ class MySQLConnection {
       if (packet.payload is MySQLPacketExtraAuthData) {
         assert(_activeAuthPluginName != null);
 
+        final payload = packet.payload as MySQLPacketExtraAuthData;
+        if (_awaitingServerPublicKey) {
+          final seed = _authSeed;
+          if (seed == null || seed.isEmpty) {
+            throw MySQLClientException('Missing authentication challenge');
+          }
+          final encrypted = MySQLPacketAuthMoreData.encryptPasswordWithRSA(
+            password: _password,
+            publicKeyPem: payload.pluginData.replaceAll('\u0000', ''),
+            challenge: seed,
+          );
+          _awaitingServerPublicKey = false;
+          _socket.add(
+            MySQLPacket(
+              sequenceID: packet.sequenceID + 1,
+              payload: MySQLPacketAuthSwitchResponse(authData: encrypted),
+              payloadLength: 0,
+            ).encode(),
+          );
+          return;
+        }
         if (_activeAuthPluginName != 'caching_sha2_password') {
           throw MySQLClientException(
-              "Unexpected auth plugin name $_activeAuthPluginName, while receiving MySQLPacketExtraAuthData packet");
+            "Unexpected auth plugin name $_activeAuthPluginName, while receiving MySQLPacketExtraAuthData packet",
+          );
         }
-
-        if (_secure == false) {
-          throw MySQLClientException(
-              "Auth plugin caching_sha2_password is supported only with secure connections. Pass secure: true or use another auth method");
+        if (payload.pluginData.isEmpty) {
+          throw MySQLClientException('Empty authentication data');
         }
-
-        final payload = packet.payload as MySQLPacketExtraAuthData;
         final status = payload.pluginData.codeUnitAt(0);
 
         if (status == 3) {
           // server has password cache. just ignore
           return;
         } else if (status == 4) {
-          // send password to the server
+          if (!_secure) {
+            if (!_allowPublicKeyRetrieval) {
+              throw MySQLClientException(
+                'caching_sha2_password requires TLS or allowPublicKeyRetrieval',
+              );
+            }
+            _awaitingServerPublicKey = true;
+            _socket.add(
+              MySQLPacket(
+                sequenceID: packet.sequenceID + 1,
+                payload: MySQLPacketAuthSwitchResponse(
+                  authData: Uint8List.fromList([2]),
+                ),
+                payloadLength: 0,
+              ).encode(),
+            );
+            return;
+          }
           final authExtraDataResponse = MySQLPacket(
             sequenceID: packet.sequenceID + 1,
             payload: MySQLPacketExtraAuthDataResponse(
@@ -305,12 +363,14 @@ class MySQLConnection {
 
         if (_activeAuthPluginName != 'sha256_password') {
           throw MySQLClientException(
-              "Unexpected plugin for AuthMoreData: $_activeAuthPluginName");
+            "Unexpected plugin for AuthMoreData: $_activeAuthPluginName",
+          );
         }
 
         if (_secure == false) {
           throw MySQLClientException(
-              "Auth plugin sha256_password is supported only with secure connections. Pass secure: true or use another auth method");
+            "Auth plugin sha256_password is supported only with secure connections. Pass secure: true or use another auth method",
+          );
         }
 
         final payload = packet.payload as MySQLPacketAuthMoreData;
@@ -338,13 +398,16 @@ class MySQLConnection {
           return;
         } else {
           throw MySQLClientException(
-              "Unknown sha256_password AuthMoreData subtype: $subType");
+            "Unknown sha256_password AuthMoreData subtype: $subType",
+          );
         }
       }
       if (packet.isErrorPacket()) {
         final errorPayload = packet.payload as MySQLPacketError;
         throw MySQLServerException(
-            errorPayload.errorMessage, errorPayload.errorCode);
+          errorPayload.errorMessage,
+          errorPayload.errorCode,
+        );
       }
 
       if (packet.isOkPacket()) {
@@ -418,6 +481,10 @@ class MySQLConnection {
     }
 
     _serverCapabilities = payload.capabilityFlags;
+    _authSeed = Uint8List.fromList([
+      ...payload.authPluginDataPart1,
+      ...?payload.authPluginDataPart2?.take(12),
+    ]);
 
     if (_secure && (_serverCapabilities & mysqlCapFlagClientSsl == 0)) {
       throw MySQLClientException(
@@ -453,7 +520,7 @@ class MySQLConnection {
             _processSocketData(chunk)
                 .onError((error, stackTrace) => _lastError = error);
           }
-        });
+        }, onError: (Object error, StackTrace _) => _handleSocketClose(error));
 
         _socketSubscription!.onDone(() {
           _handleSocketClose();
@@ -504,6 +571,11 @@ class MySQLConnection {
         break;
 
       case 'sha256_password':
+        if (!_secure && !_allowPublicKeyRetrieval && _password.isNotEmpty) {
+          throw MySQLClientException(
+              'sha256_password requires TLS or allowPublicKeyRetrieval');
+        }
+        _awaitingServerPublicKey = !_secure && _password.isNotEmpty;
         final responsePayload =
             MySQLPacketHandshakeResponse41.createWithSha256Password(
           username: _username,
@@ -523,7 +595,8 @@ class MySQLConnection {
 
       default:
         throw MySQLClientException(
-            "Unsupported auth plugin name: $authPluginName");
+          "Unsupported auth plugin name: $authPluginName",
+        );
     }
   }
 
@@ -590,6 +663,14 @@ class MySQLConnection {
     // support for iterable result set
     IterableResultSet? iterableResultSet;
     StreamSink<ResultSetRow>? sink;
+    _abortPending = (error) {
+      if (!completer.isCompleted) {
+        completer.completeError(error);
+      } else if (sink != null && state != 4) {
+        sink!.addError(error);
+        unawaited(sink!.close());
+      }
+    };
 
     // used as a pointer to handle multiple result sets
     IResultSet? currentResultSet;
@@ -627,9 +708,7 @@ class MySQLConnection {
           case 3:
             if (iterable) {
               if (iterableResultSet == null) {
-                iterableResultSet = IterableResultSet._(
-                  columns: colDefs,
-                );
+                iterableResultSet = IterableResultSet._(columns: colDefs);
 
                 sink = iterableResultSet!._sink;
                 completer.complete(iterableResultSet);
@@ -743,9 +822,12 @@ class MySQLConnection {
 
     final futureResult = completer.future;
     if (queryTimeout != null) {
-      return futureResult.timeout(queryTimeout, onTimeout: () {
-        throw MySQLClientException("Query timed out after $queryTimeout");
-      });
+      return futureResult.timeout(
+        queryTimeout,
+        onTimeout: () {
+          throw MySQLClientException("Query timed out after $queryTimeout");
+        },
+      );
     } else {
       return futureResult;
     }
@@ -755,24 +837,30 @@ class MySQLConnection {
   ///
   /// If MySQLClientException is thrown inside [callback] function, transaction is rolled back
   Future<T> transactional<T>(
-      FutureOr<T> Function(MySQLConnection conn) callback) async {
+    FutureOr<T> Function(MySQLConnection conn) callback,
+  ) async {
     // prevent double transaction
     if (_inTransaction) {
       throw MySQLClientException("Already in transaction");
     }
     _inTransaction = true;
 
-    await execute("START TRANSACTION");
-
     try {
-      final result = await callback(this);
-      await execute("COMMIT");
+      await execute("START TRANSACTION");
+      try {
+        final result = await callback(this);
+        await execute("COMMIT");
+        return result;
+      } catch (_) {
+        try {
+          await execute("ROLLBACK");
+        } catch (_) {
+          _forceClose();
+        }
+        rethrow;
+      }
+    } finally {
       _inTransaction = false;
-      return result;
-    } catch (e) {
-      await execute("ROLLBACK");
-      _inTransaction = false;
-      rethrow;
     }
   }
 
@@ -825,7 +913,8 @@ class MySQLConnection {
       // check param exists
       if (false == convertedParams.containsKey(paramName)) {
         throw MySQLClientException(
-            "There is no parameter with name: $paramName");
+          "There is no parameter with name: $paramName",
+        );
       }
 
       final newQuery = query.replaceFirst(
@@ -870,6 +959,9 @@ class MySQLConnection {
     );
 
     final completer = Completer<PreparedStmt>();
+    _abortPending = (error) {
+      if (!completer.isCompleted) completer.completeError(error);
+    };
 
     /**
      * 0 - initial
@@ -913,11 +1005,13 @@ class MySQLConnection {
               if (done) {
                 state = 2;
 
-                completer.complete(PreparedStmt._(
-                  preparedPacket: preparedPacket!,
-                  connection: this,
-                  iterable: iterable,
-                ));
+                completer.complete(
+                  PreparedStmt._(
+                    preparedPacket: preparedPacket!,
+                    connection: this,
+                    iterable: iterable,
+                  ),
+                );
 
                 _state = _MySQLConnectionState.connectionEstablished;
 
@@ -968,7 +1062,8 @@ class MySQLConnection {
   ) async {
     if (!_connected) {
       throw MySQLClientException(
-          "Can not execute prepared stmt: connection closed");
+        "Can not execute prepared stmt: connection closed",
+      );
     }
 
     // wait for ready state
@@ -1011,6 +1106,14 @@ class MySQLConnection {
     // support for iterable result set
     IterablePreparedStmtResultSet? iterableResultSet;
     StreamSink<ResultSetRow>? sink;
+    _abortPending = (error) {
+      if (!completer.isCompleted) {
+        completer.completeError(error);
+      } else if (sink != null && state != 4) {
+        sink!.addError(error);
+        unawaited(sink!.close());
+      }
+    };
 
     _responseCallback = (data) async {
       try {
@@ -1044,7 +1147,9 @@ class MySQLConnection {
               final errorPayload = packet.payload as MySQLPacketError;
               completer.completeError(
                 MySQLServerException(
-                    errorPayload.errorMessage, errorPayload.errorCode),
+                  errorPayload.errorMessage,
+                  errorPayload.errorCode,
+                ),
               );
               _state = _MySQLConnectionState.connectionEstablished;
               return;
@@ -1078,8 +1183,10 @@ class MySQLConnection {
                 return;
               }
 
-              packet =
-                  MySQLPacket.decodeBinaryResultSetRowPacket(data, colDefs);
+              packet = MySQLPacket.decodeBinaryResultSetRowPacket(
+                data,
+                colDefs,
+              );
               final values =
                   (packet.payload as MySQLBinaryResultSetRowPacket).values;
               sink!.add(ResultSetRow._(colDefs: colDefs, values: values));
@@ -1106,8 +1213,10 @@ class MySQLConnection {
                 return;
               }
 
-              packet =
-                  MySQLPacket.decodeBinaryResultSetRowPacket(data, colDefs);
+              packet = MySQLPacket.decodeBinaryResultSetRowPacket(
+                data,
+                colDefs,
+              );
 
               break;
             }
@@ -1277,12 +1386,18 @@ class MySQLConnection {
 
     _onCloseCallbacks.clear();
     _responseCallback = null;
+    _abortPending = null;
     _inTransaction = false;
     _incompleteBufferData.clear();
     _lastError = null;
   }
 
+  /// Closes the connection immediately and fails any in-flight operation.
+  void abort() => _forceClose();
+
   void _forceClose() {
+    _abortPending?.call(MySQLClientException('Connection closed'));
+    _abortPending = null;
     if (_socketSubscription != null) {
       _socketSubscription!.cancel();
     }
@@ -1312,6 +1427,9 @@ class MySQLConnection {
     await Future.doWhile(() async {
       if (_state == state) {
         return false;
+      }
+      if (_state == _MySQLConnectionState.closed) {
+        throw MySQLClientException('Connection closed');
       }
 
       await Future.delayed(Duration(microseconds: 100));
@@ -1388,9 +1506,8 @@ abstract class IResultSet
 class ResultSet extends IResultSet {
   final MySQLPacketResultSet _resultSetPacket;
 
-  ResultSet._({
-    required MySQLPacketResultSet resultSetPacket,
-  }) : _resultSetPacket = resultSetPacket;
+  ResultSet._({required MySQLPacketResultSet resultSetPacket})
+      : _resultSetPacket = resultSetPacket;
 
   @override
   int get numOfColumns => _resultSetPacket.columns.length;
@@ -1417,11 +1534,8 @@ class ResultSet extends IResultSet {
   @override
   Iterable<ResultSetColumn> get cols {
     return _resultSetPacket.columns.map(
-      (e) => ResultSetColumn(
-        name: e.name,
-        type: e.type,
-        length: e.columnLength,
-      ),
+      (e) =>
+          ResultSetColumn(name: e.name, type: e.type, length: e.columnLength),
     );
   }
 }
@@ -1430,10 +1544,15 @@ class ResultSet extends IResultSet {
 class IterableResultSet with IterableMixin<IResultSet> implements IResultSet {
   final List<MySQLColumnDefinitionPacket> _columns;
   late StreamController<ResultSetRow> _controller;
+  void Function(bool completed)? _onConsumed;
 
-  IterableResultSet._({
-    required List<MySQLColumnDefinitionPacket> columns,
-  }) : _columns = columns {
+  /// Called when a pooled result stream completes or is cancelled.
+  void onConsumed(void Function(bool completed) callback) {
+    _onConsumed = callback;
+  }
+
+  IterableResultSet._({required List<MySQLColumnDefinitionPacket> columns})
+      : _columns = columns {
     _controller = StreamController();
   }
 
@@ -1458,7 +1577,16 @@ class IterableResultSet with IterableMixin<IResultSet> implements IResultSet {
   StreamSink<ResultSetRow> get _sink => _controller.sink;
 
   @override
-  Stream<ResultSetRow> get rowsStream => _controller.stream;
+  Stream<ResultSetRow> get rowsStream async* {
+    var completed = false;
+    try {
+      yield* _controller.stream;
+      completed = true;
+    } finally {
+      _onConsumed?.call(completed);
+      _onConsumed = null;
+    }
+  }
 
   @override
   int get numOfColumns => _columns.length;
@@ -1477,11 +1605,8 @@ class IterableResultSet with IterableMixin<IResultSet> implements IResultSet {
   @override
   Iterable<ResultSetColumn> get cols {
     return _columns.map(
-      (e) => ResultSetColumn(
-        name: e.name,
-        type: e.type,
-        length: e.columnLength,
-      ),
+      (e) =>
+          ResultSetColumn(name: e.name, type: e.type, length: e.columnLength),
     );
   }
 
@@ -1495,9 +1620,8 @@ class IterableResultSet with IterableMixin<IResultSet> implements IResultSet {
 class PreparedStmtResultSet extends IResultSet {
   final MySQLPacketBinaryResultSet _resultSetPacket;
 
-  PreparedStmtResultSet._({
-    required MySQLPacketBinaryResultSet resultSetPacket,
-  }) : _resultSetPacket = resultSetPacket;
+  PreparedStmtResultSet._({required MySQLPacketBinaryResultSet resultSetPacket})
+      : _resultSetPacket = resultSetPacket;
 
   @override
   int get numOfColumns => _resultSetPacket.columns.length;
@@ -1524,11 +1648,8 @@ class PreparedStmtResultSet extends IResultSet {
   @override
   Iterable<ResultSetColumn> get cols {
     return _resultSetPacket.columns.map(
-      (e) => ResultSetColumn(
-        name: e.name,
-        type: e.type,
-        length: e.columnLength,
-      ),
+      (e) =>
+          ResultSetColumn(name: e.name, type: e.type, length: e.columnLength),
     );
   }
 }
@@ -1571,11 +1692,8 @@ class IterablePreparedStmtResultSet extends IResultSet {
   @override
   Iterable<ResultSetColumn> get cols {
     return _columns.map(
-      (e) => ResultSetColumn(
-        name: e.name,
-        type: e.type,
-        length: e.columnLength,
-      ),
+      (e) =>
+          ResultSetColumn(name: e.name, type: e.type, length: e.columnLength),
     );
   }
 }
@@ -1640,8 +1758,10 @@ class ResultSetRow {
     final value = colAt(colIndex);
     final colDef = _colDefs[colIndex];
 
-    return colDef.type
-        .convertStringValueToProvidedType<T>(value, colDef.columnLength);
+    return colDef.type.convertStringValueToProvidedType<T>(
+      value,
+      colDef.columnLength,
+    );
   }
 
   /// Get column data by column name
@@ -1678,8 +1798,10 @@ class ResultSetRow {
 
     final colDef = _colDefs[colIndex];
 
-    return colDef.type
-        .convertStringValueToProvidedType<T>(value, colDef.columnLength);
+    return colDef.type.convertStringValueToProvidedType<T>(
+      value,
+      colDef.columnLength,
+    );
   }
 
   /// Get data for all columns
@@ -1766,6 +1888,13 @@ class PreparedStmt {
   final MySQLPacketStmtPrepareOK _preparedPacket;
   final MySQLConnection _connection;
   final bool _iterable;
+  void Function()? _onDeallocate;
+  bool _deallocated = false;
+
+  /// Registers the release of the pooled connection owned by this statement.
+  void onDeallocate(void Function() callback) {
+    _onDeallocate = callback;
+  }
 
   PreparedStmt._({
     required MySQLPacketStmtPrepareOK preparedPacket,
@@ -1779,6 +1908,9 @@ class PreparedStmt {
 
   /// Executes this prepared statement with given [params]
   Future<IResultSet> execute(List<dynamic> params) async {
+    if (_deallocated) {
+      throw MySQLClientException('Prepared statement is closed');
+    }
     if (numOfParams != params.length) {
       throw MySQLClientException(
         "Can not execute prepared stmt: number of passed params != number of prepared params",
@@ -1792,7 +1924,20 @@ class PreparedStmt {
   ///
   /// Use this method to prevent memory leaks for long running connections
   /// All prepared statements are automatically deallocated by database when connection is closed
-  Future<void> deallocate() {
-    return _connection._deallocatePreparedStmt(this);
+  Future<void> deallocate() async {
+    if (_deallocated) return;
+    _deallocated = true;
+    try {
+      await _connection._deallocatePreparedStmt(this);
+    } catch (_) {
+      if (_onDeallocate != null) {
+        _onDeallocate = null;
+        _connection.abort();
+      }
+      rethrow;
+    } finally {
+      _onDeallocate?.call();
+      _onDeallocate = null;
+    }
   }
 }

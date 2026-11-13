@@ -69,6 +69,28 @@ await conn.connect();
 **Warning**
 By default connection is secure. If you don't want to use SSL (TLS) connection, pass *secure: false*
 
+For `caching_sha2_password` and `sha256_password`, a non-TLS connection that
+requires full authentication can opt in to `allowPublicKeyRetrieval: true` on
+the connection or pool. This
+retrieves the server's RSA key without verifying its identity, and does not
+encrypt queries or results; use it only on a trusted local connection. TLS
+remains the default.
+
+For compatibility, the current default accepts untrusted TLS certificates.
+Set `onBadCertificate: (_) => false` to reject them, and provide a trusted CA
+through `securityContext` when using a private certificate authority.
+
+Pooled prepared statements hold their connection until `deallocate()` is called.
+Pooled iterable results hold it until the rows stream completes; cancelling the
+stream closes that connection so it cannot be reused while a result is pending.
+
+`test/pool_auth_test.dart` uses a disposable MySQL database via `TEST_MYSQL_PORT`.
+Set `TEST_MYSQL_COLD_AUTH=1` after resetting the test account's authentication
+cache to exercise the full-auth refusal path. To test `sha256_password`, create
+the disposable `artist_sha256_test` account and set `TEST_MYSQL_SHA256_USER=1`.
+The empty-password test similarly uses `artist_empty_test` and
+`TEST_MYSQL_EMPTY_USER=1`.
+
 #### Query database
 
 ```dart
@@ -184,10 +206,18 @@ for (final result in resultSets) {
 
 ### Tests
 
-To run tests execute
+Run the unit tests (database-dependent tests are skipped unless configured):
 
 ```bash
 dart test
+```
+
+The legacy integration tests connect to `localhost:3306` as `root` with password
+`root`, use the `test_db` database, and create and drop tables and procedures.
+Run them only against a disposable local MySQL instance:
+
+```bash
+RUN_LOCAL_MYSQL_TESTS=1 dart test --concurrency=1
 ```
 
 ### Error handling

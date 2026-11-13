@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
+
 import 'package:buffer/buffer.dart';
 import 'package:mysql_client_plus/mysql_protocol.dart';
 import 'package:mysql_client_plus/mysql_protocol_extension.dart';
@@ -71,10 +72,12 @@ class MySQLPacketHandshakeResponse41 extends MySQLPacketPayload {
 
     final passwordBytes = utf8.encode(password);
 
-    final authData = xor(
-      sha256(passwordBytes),
-      sha256(sha256(sha256(passwordBytes)) + challenge),
-    );
+    final authData = password.isEmpty
+        ? Uint8List(0)
+        : xor(
+            sha256(passwordBytes),
+            sha256(sha256(sha256(passwordBytes)) + challenge),
+          );
 
     return MySQLPacketHandshakeResponse41(
       capabilityFlags: _supportedCapabitilies,
@@ -103,7 +106,7 @@ class MySQLPacketHandshakeResponse41 extends MySQLPacketPayload {
     if (secure) {
       authData = Uint8List.fromList(utf8.encode('$password\u0000'));
     } else {
-      authData = Uint8List(0);
+      authData = password.isEmpty ? Uint8List(0) : Uint8List.fromList([1]);
     }
 
     return MySQLPacketHandshakeResponse41(

@@ -1,3 +1,13 @@
+## 0.2.0
+
+* **Breaking:** Require Dart 3.4 or later, matching the minimum required by the existing runtime dependencies.
+* **Breaking:** Non-TLS full authentication with `caching_sha2_password` or `sha256_password` now requires an explicit `allowPublicKeyRetrieval: true`. This retrieves an unverified RSA key and should only be used on a trusted network.
+* **Breaking:** Pooled prepared statements retain their connection until `deallocate()`; pooled iterable results retain theirs until consumed or cancelled. Always release these resources to avoid exhausting the pool.
+* Change `MySQLConnectionPool.withConnection` to return `Future<T>` and reliably release connections when callbacks fail.
+* Fix pool connection limits, waiter handling, shutdown, disconnected connection recovery, and transaction cleanup.
+* Fix empty-password authentication, handshake timeouts, interrupted connections, and binary/text result decoding.
+* Add integration coverage for pool, transaction, authentication, TLS and result handling. Legacy database tests require explicit opt-in because they modify database tables.
+
 ## 0.1.3
 * Add support for the caching_sha2_password authentication plugin.
 * Fix MaxConnections has no effect  [#1](https://github.com/biner88/mysql_client_plus/issues/2)

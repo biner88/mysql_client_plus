@@ -236,12 +236,8 @@ class MySQLColumnType {
 }
 
 Tuple2<dynamic, int> parseBinaryColumnData(
-  int columnType,
-  ByteData data,
-  Uint8List buffer,
-  int startOffset,
-  int flags,
-) {
+    int columnType, ByteData data, Uint8List buffer, int startOffset, int flags,
+    [int? charset]) {
   switch (columnType) {
     case mysqlColumnTypeTiny: // 1 byte
       {
@@ -389,6 +385,10 @@ Tuple2<dynamic, int> parseBinaryColumnData(
     case mysqlColumnTypeEnum:
     case mysqlColumnTypeSet:
       {
+        if (charset == 63) {
+          final bytes = buffer.getLengthEncodedBytes(startOffset);
+          return Tuple2(bytes.item1, bytes.item2);
+        }
         final result = buffer.getUtf8LengthEncodedString(startOffset);
         return Tuple2(result.item1, result.item2);
       }
@@ -408,7 +408,8 @@ Tuple2<dynamic, int> parseBinaryColumnData(
     case mysqlColumnTypeGeometry:
     case mysqlColumnTypeBit:
       {
-        final isBinary = (flags & 0x80) != 0;
+        final isBinary = columnType == mysqlColumnTypeBit ||
+            (charset == null ? (flags & 0x80) != 0 : charset == 63);
         if (isBinary) {
           final lengthEncoded = buffer.getLengthEncodedBytes(startOffset);
           return Tuple2(lengthEncoded.item1, lengthEncoded.item2);
